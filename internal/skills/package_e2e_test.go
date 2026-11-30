@@ -132,10 +132,9 @@ func TestRealMPMWorkspaceSelectsAndLoads(t *testing.T) {
 // documented `mpm call mpm_skills` contract and reports package
 // identity.
 //
-// The fixture exists because no released MPM accepts a multi-file
-// package yet (P8, issue #253). When P8 lands, this test should be
-// re-pointed at a real import; the HAL-side path it exercises does not
-// change.
+// The fixture keeps the discovery/routing/entrypoint path independent of
+// a particular MPM build. The real P8 package path is exercised against
+// an actual imported package in package_e2e_p8_test.go.
 func TestPackagedEntrypointThroughFixtureMPM(t *testing.T) {
 	// One binary answering both list and read: the fixture inspects the
 	// action in the payload, exactly as MPM does.

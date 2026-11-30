@@ -12,10 +12,12 @@ import (
 // use without loading anything else. The supporting files of a package
 // stay unread unless the operator (never the model, never the router)
 // asks for one explicitly, and then only through bounded chunk reads
-// defined here. MPM's read-only package operations (tracked upstream as
-// P8) do not exist yet, so the production client does not implement
-// PackageSource: the real P8 adapter is a separate, clearly identified
-// integration step. Until then, test doubles stand in for it.
+// defined here. MPM P8 shipped the three read-only package operations,
+// and package_source.go binds them to this interface over the same
+// `mpm call mpm_skills` transport as discovery and entrypoint loading.
+// The binding is explicit: the ordinary client still does not implement
+// PackageSource by accident, and test doubles remain useful for fault
+// injection.
 //
 // The security posture is structural, not advisory:
 //   - this interface has no write, execute, materialise or auto-load
@@ -57,9 +59,8 @@ type PackageDigest struct {
 }
 
 // PackageSource reads the supporting files of a skill package in
-// bounded pieces. Implementations speak MPM's read-only package
-// operations once those exist; until then only test doubles implement
-// it.
+// bounded pieces. The production implementation speaks MPM's read-only
+// package operations; test doubles stand in for fault injection.
 type PackageSource interface {
 	// ListFiles lists supporting files without loading any bytes.
 	ListFiles(ctx context.Context, skillID string) ([]PackageFile, error)

@@ -675,10 +675,12 @@ that fits the request, without being told which to use.
   a package, and never fetches supporting files during discovery or an
   ordinary read. Progressive reads (bounded chunks, integrity
   verification) are defined behind a narrow interface in
-  `internal/skills/packages.go`; they stay unwired until MPM exposes its
-  read-only package operations (upstream P8, issue #253). Until then,
-  `/skills` reports package provenance only when a response carries it,
-  and a store without packages behaves exactly as before.
+  `internal/skills/packages.go`. Slice 002 binds that interface to the
+  shipped MPM P8 read-only operations (`files`, `read_file`, `verify`)
+  through `Client.PackageSource()`; the adapter is explicit, so discovery
+  and an ordinary read still never fetch supporting bytes. `/skills`
+  reports package provenance only when a response carries it, and a store
+  without packages behaves exactly as before.
 - `/skills` lists what is available, `/skill <name>` pins one for the
   writing task ahead, `/skill auto` restores automatic routing, and
   `/diag` names the skill of the latest request and where it came from.

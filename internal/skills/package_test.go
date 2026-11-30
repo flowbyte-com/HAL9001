@@ -224,8 +224,8 @@ func TestPackageFileListingIsCapped(t *testing.T) {
 	}
 }
 
-// A package read is not available from the production client: the P8
-// operations do not exist yet, and HAL says so instead of guessing.
+// The production client itself still does not implement PackageSource:
+// package reads go through the explicit adapter (Client.PackageSource).
 func TestClientDoesNotImplementPackageSource(t *testing.T) {
 	var c any = &Client{}
 	if _, ok := c.(PackageSource); ok {
@@ -349,5 +349,22 @@ func TestFakeMPMIsUsed(t *testing.T) {
 	var probe map[string]any
 	if err := json.Unmarshal([]byte(`{"ok":true}`), &probe); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// TestProductionPackageSourceIsExplicitlyBound pins the Slice 002
+// production wiring: the ordinary client still does not implement
+// PackageSource by accident, but it exposes a real adapter that does.
+func TestProductionPackageSourceIsExplicitlyBound(t *testing.T) {
+	var c any = &Client{}
+	if _, ok := c.(PackageSource); ok {
+		t.Fatal("the client claims package support without an explicit adapter")
+	}
+	source := (&Client{}).PackageSource()
+	if source == nil {
+		t.Fatal("the client exposes no production package source")
+	}
+	if _, ok := source.(PackageSource); !ok {
+		t.Fatalf("the production source does not implement PackageSource: %T", source)
 	}
 }

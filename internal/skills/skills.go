@@ -251,8 +251,9 @@ type readEnvelope struct {
 // empty, and the entrypoint projection is still exactly what was
 // loaded.
 //
-// Progressive package reads are a later integration step (upstream P8,
-// issue #253); nothing here depends on them.
+// Progressive package reads are wired separately through
+// Client.PackageSource (upstream P8, issue #253); nothing here loads
+// supporting files on discovery or an ordinary read.
 //
 // Every field is optional and every value is untrusted display
 // metadata. An absent block changes nothing: the skill is treated
