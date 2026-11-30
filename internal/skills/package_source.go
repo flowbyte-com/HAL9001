@@ -14,13 +14,23 @@
 // IDs and file paths are store identifiers, not host paths; they are
 // validated before being sent.
 //
-// HAL's byte-oriented PackageSource and MPM's line-oriented read API are
-// bridged by paging with MPM's own `next_offset` (a LINE index) while
-// accumulating raw bytes, then slicing the requested BYTE range. Every
-// page is bounded by `max_bytes` and the assembled prefix by
-// MaxPackageReadTotal, so no call can inline a whole package into a
-// request. A terminal `line_too_large` response and any integrity refusal
-// fail closed: there is no fallback that serves unverified bytes.
+// # Line-to-byte bridge
+//
+// HAL's PackageSource counts BYTES; MPM's read_file counts LINES and
+// applies max_bytes at whole-line boundaries. The upstream page budget is
+// therefore FIXED at PackageChunkDefault and is never shrunk to the
+// remaining HAL byte range: a shrinking budget can turn an ordinary line
+// that merely crosses the requested boundary into a terminal
+// line_too_large response. HAL pages with MPM's own next_offset, assembles
+// a bounded prefix, and slices the requested byte range only afterwards.
+// Overfetch is bounded by at most one upstream page; the temporary prefix
+// is capped at maxUpstreamPrefix. A first line larger than the page budget
+// is a genuine upstream terminal refusal and is propagated as such.
+//
+// Every read is request-bounded as well as byte-bounded. Refusals and
+// contradictory responses fail closed; no partial result is returned
+// after a failed operation. Verify is explicit and stateless: a failed
+// Verify never installs a global latch or suppresses an independent read.
 
 package skills
 
@@ -32,6 +42,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+)
+
+const (
+	// packageUpstreamPageBudget is the FIXED max_bytes of every read_file
+	// page. It is the HAL chunk size, not the remaining requested byte
+	// range: MPM returns whole lines, so the two must be decoupled.
+	packageUpstreamPageBudget = PackageChunkDefault
+	// maxPackageReadPages bounds the requests one ReadChunk may make,
+	// independently of the caller's context. Eight 32 KiB pages cover the
+	// 256 KiB maximum assembled file; sixteen leaves headroom without
+	// allowing an unbounded malformed continuation loop.
+	maxPackageReadPages = 16
+	// maxUpstreamPrefix is the hard temporary-memory bound: the largest
+	// assembled file plus at most one overfetched page.
+	maxUpstreamPrefix = MaxPackageReadTotal + packageUpstreamPageBudget
 )
 
 // MPMPackageSource implements PackageSource against a P8-capable MPM.
@@ -134,10 +159,17 @@ func (s *MPMPackageSource) call(ctx context.Context, action string, params map[s
 		if detail == "" {
 			detail = "no diagnostic returned"
 		}
+		// An unsupported operation is distinguishable even when the
+		// backend also supplies a reason (N6). Integrity failures and
+		// other package refusals are never reclassified as unsupported.
+		lower := strings.ToLower(detail + " " + envelope.Reason)
+		if strings.Contains(lower, "unknown action") ||
+			strings.Contains(lower, "unknown_action") ||
+			strings.Contains(lower, "unsupported_action") {
+			return fmt.Errorf("%w: MPM has no %s action: %s", ErrPackageUnsupported, action, detail)
+		}
 		if envelope.Reason != "" {
 			detail = envelope.Reason + ": " + detail
-		} else if strings.Contains(strings.ToLower(detail), "unknown action") {
-			return fmt.Errorf("%w: MPM has no %s action: %s", ErrPackageUnsupported, action, detail)
 		}
 		return fmt.Errorf("%w: mpm_skills %s refused: %s", ErrPackageUnavailable, action, detail)
 	}
@@ -164,6 +196,37 @@ func validPackagePath(path string) bool {
 	return true
 }
 
+// normalizeDigest strips MPM's optional display prefix and folds case.
+// It is applied to BOTH expected and returned digests, including
+// per-file digests, and never silently accepts an empty value.
+func normalizeDigest(value string) string {
+	v := strings.ToLower(strings.TrimSpace(value))
+	return strings.TrimPrefix(v, "sha256:")
+}
+
+// validUpstreamDigest validates the representation M8 actually emits:
+// a lowercase (or prefixed/case-folded) 64-hex SHA-256. Malformed values
+// are refused rather than compared and maybe accepted by accident.
+func validUpstreamDigest(value string) (string, bool) {
+	v := normalizeDigest(value)
+	if len(v) != sha256.Size*2 {
+		return "", false
+	}
+	for _, c := range v {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return "", false
+		}
+	}
+	return v, true
+}
+
+// identityMatches checks that a response belongs to the requested skill
+// when the upstream response names one. MPM P8 always names it; an
+// absent field is tolerated for older fixtures.
+func identityMatches(got, want string) bool {
+	return strings.TrimSpace(got) == "" || got == want
+}
+
 // ListFiles lists package metadata only; no file bytes are returned.
 func (s *MPMPackageSource) ListFiles(ctx context.Context, skillID string) ([]PackageFile, error) {
 	if strings.TrimSpace(skillID) == "" {
@@ -173,20 +236,42 @@ func (s *MPMPackageSource) ListFiles(ctx context.Context, skillID string) ([]Pac
 	if err := s.call(ctx, "files", map[string]any{"skill_id": skillID}, &response); err != nil {
 		return nil, err
 	}
+	if !identityMatches(response.SkillID, skillID) {
+		return nil, fmt.Errorf("%w: the listing names skill %q, want %q", ErrPackageUnavailable, response.SkillID, skillID)
+	}
+	if response.PackageHash != "" {
+		if _, ok := validUpstreamDigest(response.PackageHash); !ok {
+			return nil, fmt.Errorf("%w: the listing carries a malformed package digest", ErrPackageUnavailable)
+		}
+	}
+	if response.Count > 0 && response.Count != len(response.Files) {
+		return nil, fmt.Errorf("%w: the listing says %d files but carries %d", ErrPackageUnavailable, response.Count, len(response.Files))
+	}
 	out := make([]PackageFile, 0, len(response.Files))
+	seen := make(map[string]bool, len(response.Files))
 	for _, f := range response.Files {
 		if !validPackagePath(f.Path) {
 			return nil, fmt.Errorf("%w: MPM listed an invalid package path %q", ErrPackageUnavailable, f.Path)
 		}
+		if seen[f.Path] {
+			return nil, fmt.Errorf("%w: MPM listed %q twice", ErrPackageUnavailable, f.Path)
+		}
+		seen[f.Path] = true
+		sum, ok := validUpstreamDigest(f.SHA256)
+		if !ok {
+			return nil, fmt.Errorf("%w: MPM listed a malformed digest for %q", ErrPackageUnavailable, f.Path)
+		}
 		size := int64(-1)
 		if f.SizeBytes.String() != "" {
-			if n, err := f.SizeBytes.Int64(); err == nil {
+			if n, err := f.SizeBytes.Int64(); err == nil && n >= 0 {
 				size = n
+			} else {
+				return nil, fmt.Errorf("%w: MPM listed a malformed size for %q", ErrPackageUnavailable, f.Path)
 			}
 		}
 		out = append(out, PackageFile{
 			Path:   f.Path,
-			SHA256: strings.TrimSpace(f.SHA256),
+			SHA256: sum,
 			Size:   size,
 			Role:   strings.TrimSpace(f.Role),
 		})
@@ -195,9 +280,9 @@ func (s *MPMPackageSource) ListFiles(ctx context.Context, skillID string) ([]Pac
 }
 
 // ReadChunk returns at most limit bytes of one file from a BYTE offset,
-// together with the file's total size. MPM pages by LINE; the adapter
-// follows MPM's own next_offset and slices the requested byte range from
-// the bounded prefix it assembled.
+// together with the file's total size. The upstream page budget is FIXED;
+// the requested byte range is sliced only after the bounded prefix is
+// assembled.
 func (s *MPMPackageSource) ReadChunk(ctx context.Context, skillID, path string, offset, limit int64) ([]byte, int64, error) {
 	if strings.TrimSpace(skillID) == "" || !validPackagePath(path) {
 		return nil, 0, fmt.Errorf("%w: invalid package selector", ErrPackageUnavailable)
@@ -219,23 +304,17 @@ func (s *MPMPackageSource) ReadChunk(ctx context.Context, skillID, path string, 
 		wantTotal  int64 = -1
 		lineOffset int
 	)
-	for {
+	completed := false
+	for page := 0; page < maxPackageReadPages; page++ {
 		if err := ctx.Err(); err != nil {
 			return nil, 0, err
-		}
-		budget := target - int64(len(prefix))
-		if budget > MaxPackageReadTotal-int64(len(prefix)) {
-			budget = MaxPackageReadTotal - int64(len(prefix))
-		}
-		if budget <= 0 {
-			break
 		}
 		var response mpmReadResponse
 		params := map[string]any{
 			"skill_id":  skillID,
 			"path":      path,
 			"raw":       true,
-			"max_bytes": budget,
+			"max_bytes": packageUpstreamPageBudget, // FIXED, never the residual range
 		}
 		if lineOffset > 0 {
 			params["offset"] = lineOffset
@@ -244,38 +323,51 @@ func (s *MPMPackageSource) ReadChunk(ctx context.Context, skillID, path string, 
 			return nil, 0, err
 		}
 		if response.Terminal {
-			// The one result that forbids resuming. Serve nothing.
+			// The genuine upstream terminal result: nothing is served.
 			reason := response.Reason
 			if reason == "" {
 				reason = "terminal_read_failure"
 			}
 			return nil, 0, fmt.Errorf("%w: %s for %q", ErrPackageUnavailable, reason, path)
 		}
+		// read_file does not carry skill_id in the shipped contract;
+		// its identity is the requested path and the source marker.
+		if response.Path != path || (response.Source != "" && response.Source != "skill_package") {
+			return nil, 0, fmt.Errorf("%w: a read response contradicts its request", ErrPackageUnavailable)
+		}
+		if response.Offset != lineOffset {
+			return nil, 0, fmt.Errorf("%w: %q answered at line %d, requested %d", ErrPackageUnavailable, path, response.Offset, lineOffset)
+		}
 		if response.Encoding != "base64" {
 			return nil, 0, fmt.Errorf("%w: unexpected %q encoding for %q", ErrPackageUnavailable, response.Encoding, path)
 		}
-		page, err := base64.StdEncoding.DecodeString(response.Content)
+		pageBytes, err := base64.StdEncoding.DecodeString(response.Content)
 		if err != nil {
 			return nil, 0, fmt.Errorf("%w: invalid base64 for %q: %v", ErrPackageUnavailable, path, err)
 		}
 		total, err := response.SizeBytes.Int64()
-		if err != nil || total < 0 {
-			return nil, 0, fmt.Errorf("%w: %q reported no size", ErrPackageUnavailable, path)
+		if err != nil || total < 0 || total > MaxPackageReadTotal {
+			return nil, 0, fmt.Errorf("%w: %q reported an unusable size", ErrPackageUnavailable, path)
 		}
-		sum := normalizeDigest(response.SHA256)
-		if sum == "" {
-			return nil, 0, fmt.Errorf("%w: %q reported no digest", ErrPackageUnavailable, path)
+		sum, ok := validUpstreamDigest(response.SHA256)
+		if !ok {
+			return nil, 0, fmt.Errorf("%w: %q reported a malformed digest", ErrPackageUnavailable, path)
 		}
 		if wantTotal < 0 {
 			wantTotal, wantSum = total, sum
 		} else if total != wantTotal || sum != wantSum {
 			return nil, 0, fmt.Errorf("%w: %q changed mid-read", ErrPackageUnavailable, path)
 		}
-		if int64(len(page)) > budget {
-			return nil, 0, fmt.Errorf("%w: MPM delivered %d bytes for a %d-byte budget", ErrPackageUnavailable, len(page), budget)
+		if int64(len(pageBytes)) > packageUpstreamPageBudget {
+			return nil, 0, fmt.Errorf("%w: MPM delivered %d bytes for a %d-byte page", ErrPackageUnavailable, len(pageBytes), packageUpstreamPageBudget)
 		}
-		prefix = append(prefix, page...)
-		if int64(len(prefix)) > wantTotal || int64(len(prefix)) > MaxPackageReadTotal {
+		if response.Truncated && len(pageBytes) == 0 {
+			// A continuation claim with no bytes can spin forever;
+			// refuse it here instead of relying on caller cancellation.
+			return nil, 0, fmt.Errorf("%w: %q claimed progress without bytes", ErrPackageUnavailable, path)
+		}
+		prefix = append(prefix, pageBytes...)
+		if int64(len(prefix)) > wantTotal || int64(len(prefix)) > maxUpstreamPrefix {
 			return nil, 0, fmt.Errorf("%w: %q delivered more bytes than reported", ErrPackageUnavailable, path)
 		}
 		if !response.Truncated {
@@ -287,12 +379,19 @@ func (s *MPMPackageSource) ReadChunk(ctx context.Context, skillID, path string, 
 			if got := sha256.Sum256(prefix); hex.EncodeToString(got[:]) != wantSum {
 				return nil, 0, fmt.Errorf("%w: %q digest mismatch", ErrPackageUnavailable, path)
 			}
+			completed = true
 			break
 		}
 		if response.NextOffset == nil || *response.NextOffset <= lineOffset {
 			return nil, 0, fmt.Errorf("%w: %q did not advance its continuation", ErrPackageUnavailable, path)
 		}
+		if response.Lines > 0 && *response.NextOffset != lineOffset+response.Lines {
+			return nil, 0, fmt.Errorf("%w: %q continuation does not match its line count", ErrPackageUnavailable, path)
+		}
 		lineOffset = *response.NextOffset
+	}
+	if !completed {
+		return nil, 0, fmt.Errorf("%w: %q exceeded %d bounded read requests", ErrPackageUnavailable, path, maxPackageReadPages)
 	}
 
 	if offset >= int64(len(prefix)) {
@@ -309,7 +408,9 @@ func (s *MPMPackageSource) ReadChunk(ctx context.Context, skillID, path string, 
 
 // Verify asks MPM for its authoritative integrity result, binds the
 // package identity the caller expects, and compares listed file digests
-// with the expected record. It returns no content on any path.
+// with the expected record. It returns no content on any path and holds
+// no verification state: the caller is responsible for calling Verify
+// explicitly and for supplying the expected digests.
 func (s *MPMPackageSource) Verify(ctx context.Context, skillID string, want PackageDigest) error {
 	if strings.TrimSpace(skillID) == "" {
 		return fmt.Errorf("%w: a skill id is required", ErrPackageUnavailable)
@@ -321,7 +422,10 @@ func (s *MPMPackageSource) Verify(ctx context.Context, skillID string, want Pack
 	if err := s.call(ctx, "verify", map[string]any{"skill_id": skillID}, &response); err != nil {
 		return err
 	}
-	if !response.Verified {
+	if !identityMatches(response.SkillID, skillID) {
+		return fmt.Errorf("%w: verification names skill %q, want %q", ErrPackageUnavailable, response.SkillID, skillID)
+	}
+	if !response.Verified || len(response.Failures) > 0 {
 		checks := make([]string, 0, len(response.Failures))
 		for _, f := range response.Failures {
 			checks = append(checks, f.Check)
@@ -331,9 +435,9 @@ func (s *MPMPackageSource) Verify(ctx context.Context, skillID string, want Pack
 		}
 		return fmt.Errorf("%w: MPM verify failed: %s", ErrPackageUnavailable, strings.Join(checks, ", "))
 	}
-	gotHash := normalizeDigest(response.PackageHash)
-	if gotHash == "" {
-		return fmt.Errorf("%w: MPM verify returned no package digest", ErrPackageUnavailable)
+	gotHash, ok := validUpstreamDigest(response.PackageHash)
+	if !ok {
+		return fmt.Errorf("%w: MPM verify returned a malformed package digest", ErrPackageUnavailable)
 	}
 	if want.PackageHash != "" && gotHash != normalizeDigest(want.PackageHash) {
 		return fmt.Errorf("%w: package hash mismatch", ErrPackageUnavailable)
@@ -345,13 +449,8 @@ func (s *MPMPackageSource) Verify(ctx context.Context, skillID string, want Pack
 	if err != nil {
 		return err
 	}
+	if response.FileCount > 0 && response.FileCount != len(files) {
+		return fmt.Errorf("%w: verify says %d files, the listing has %d", ErrPackageUnavailable, response.FileCount, len(files))
+	}
 	return VerifyPackageDigest(files, want)
-}
-
-// normalizeDigest strips the optional display prefix MPM uses in some
-// diagnostics. Both sides are trimmed; an empty digest stays empty and
-// is refused by the callers above.
-func normalizeDigest(value string) string {
-	v := strings.ToLower(strings.TrimSpace(value))
-	return strings.TrimPrefix(v, "sha256:")
 }

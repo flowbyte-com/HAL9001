@@ -148,6 +148,11 @@ func ReadBounded(ctx context.Context, src PackageSource, skillID, path string, m
 // VerifyPackageDigest compares listed files against expected digests.
 // It reports tampering, unexpected files and missing files alike, and
 // says nothing on success.
+//
+// Both sides are case-folded and MPM's optional `sha256:` display prefix
+// is removed before comparison. This is representation only: an empty
+// digest is still refused, and a different digest still mismatches. The
+// plain-hex fixtures Slice 001 uses are unaffected.
 func VerifyPackageDigest(got []PackageFile, want PackageDigest) error {
 	if want.PackageHash == "" && len(want.Files) == 0 {
 		return fmt.Errorf("skills: nothing to verify against")
@@ -165,7 +170,7 @@ func VerifyPackageDigest(got []PackageFile, want PackageDigest) error {
 		if f.SHA256 == "" {
 			return fmt.Errorf("skills: package file %q carries no digest to check", f.Path)
 		}
-		if f.SHA256 != wantSum {
+		if normalizeDigest(f.SHA256) != normalizeDigest(wantSum) {
 			return fmt.Errorf("skills: package file %q digest mismatch", f.Path)
 		}
 	}
