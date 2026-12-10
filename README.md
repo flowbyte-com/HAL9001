@@ -1,3 +1,5 @@
+![HAL9001](docs/HAL9001.jpg)
+
 # HAL9001
 
 HAL9001 is a conversational thinking partner that investigates, architects,
